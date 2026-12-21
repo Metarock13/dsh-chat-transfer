@@ -1,0 +1,5 @@
+node_modules/
+*.dshchats
+*.dshchats.part
+*.log
+.DS_Store

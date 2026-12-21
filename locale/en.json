@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Chat transfer",
+    "description": "Chat transfer icon in the left panel. Export: pick chats from a list and save them, with their images and files, into one .dshchats file. Import on another machine: choose that file, tick the chats you need and optionally remap the home folder path. Import runs through the installed dsh-chat-import plugin; importing the same chat again is skipped."
+  }
+}
