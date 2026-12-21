@@ -7,16 +7,14 @@
 
 Нужен DeepSeek Harness и плагин `dsh-chat-import` (ставится из каталога плагинов).
 
-1. Скачайте папку плагина:
-   ```sh
-   git clone https://github.com/Metarock13/dsh-chat-transfer.git ~/dsh-chat-transfer
+1. В DeepSeek Harness откройте **Plugins → Add plugin**.
+2. Введите строку и установите:
    ```
-   Репозиторий приватный: сначала войдите в GitHub (`gh auth login`)
-   или скачайте ZIP со страницы репозитория в браузере, где вы вошли в аккаунт.
-2. В DeepSeek Harness откройте **Plugins → Add plugin** и выберите папку `~/dsh-chat-transfer`.
+   github:Metarock13/dsh-chat-transfer
+   ```
 3. Слева появится значок «Перенос чатов».
 
-Обновление: `cd ~/dsh-chat-transfer && git pull`, затем выключите и включите плагин в **Plugins**.
+Можно и попросить агента в чате: «установи плагин github:Metarock13/dsh-chat-transfer».
 
 ## Как пользоваться
 
