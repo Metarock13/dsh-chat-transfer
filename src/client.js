@@ -264,6 +264,7 @@ window.__ModuleLoader__.load({
     const STATUS = {
       imported: () => t('импортирован', 'imported'),
       appended: () => t('дополнен', 'appended'),
+      moved: () => t('перенесён', 'moved'),
       'already-imported': () => t('уже был импортирован', 'already imported'),
       skipped: () => t('пропущен', 'skipped'),
       failed: () => t('ошибка', 'failed'),
@@ -278,6 +279,8 @@ window.__ModuleLoader__.load({
       const [remapOn, setRemapOn] = useState(false)
       const [remapFrom, setRemapFrom] = useState('')
       const [remapTo, setRemapTo] = useState('')
+      const [createFolders, setCreateFolders] = useState(true)
+      const [moveExisting, setMoveExisting] = useState(true)
       const [progress, setProgress] = useState(null)
       const [busy, setBusy] = useState(false)
       const [result, setResult] = useState(null)
@@ -316,7 +319,9 @@ window.__ModuleLoader__.load({
           const value = await streamApi('/import', {
             path: archive.path,
             ids: [...selected],
-            remap: remapOn && remapFrom.trim() && remapTo.trim() ? { from: remapFrom.trim(), to: remapTo.trim() } : undefined,
+            remap: remapOn && remapFrom.trim() && remapTo.trim() ? { from: remapFrom.trim(), to: remapTo.trim() } : false,
+            createFolders,
+            moveExisting,
           }, setProgress)
           setResult(value)
         } catch (e) {
@@ -360,7 +365,19 @@ window.__ModuleLoader__.load({
               h('span', { className: 'ct-muted' }, t('Было', 'From')),
               h('input', { className: 'ct-input ct-mono', value: remapFrom, onChange: (e) => setRemapFrom(e.target.value), placeholder: '/Users/old' }),
               h('span', { className: 'ct-muted' }, t('Стало', 'To')),
-              h('input', { className: 'ct-input ct-mono', value: remapTo, onChange: (e) => setRemapTo(e.target.value), placeholder: '/Users/new' })) : null),
+              h('input', { className: 'ct-input ct-mono', value: remapTo, onChange: (e) => setRemapTo(e.target.value), placeholder: '/Users/new' })) : null,
+            h('label', { style: { display: 'flex', gap: 8, alignItems: 'flex-start', cursor: 'pointer', marginTop: 10 } },
+              h('input', { type: 'checkbox', checked: createFolders, onChange: (e) => setCreateFolders(e.target.checked), style: { marginTop: 3 } }),
+              h('span', null, t('Раскладывать по пространствам проектов',
+                'Put chats into their project workspaces'),
+                h('div', { className: 'ct-muted' }, t('Если папки проекта нет на этом компьютере, создать пустую папку и пространство с тем же названием. Иначе такие чаты попадут в общее пространство dsh-chat-import-workspace.',
+                  'Missing project folders are created empty, with a workspace of the same name. Otherwise such chats go to the shared dsh-chat-import-workspace.')))),
+            h('label', { style: { display: 'flex', gap: 8, alignItems: 'flex-start', cursor: 'pointer', marginTop: 8 } },
+              h('input', { type: 'checkbox', checked: moveExisting, onChange: (e) => setMoveExisting(e.target.checked), style: { marginTop: 3 } }),
+              h('span', null, t('Переложить уже импортированные чаты из общего пространства',
+                'Move chats imported earlier out of the shared workspace'),
+                h('div', { className: 'ct-muted' }, t('Чат появится в своём пространстве, а старая копия уйдёт в архив (её можно вернуть). Если старую копию вы уже продолжали здесь, она останется на месте.',
+                  'The chat appears in its workspace and the old copy is archived (restorable). An old copy you continued here stays where it is.'))))),
           h('div', { className: 'ct-bar' },
             h('button', { className: 'ct-btn ct-primary', disabled: busy || selected.size === 0 || !archive.chatImportAvailable, onClick: run },
               busy ? t('Импорт…', 'Importing…') : t(`Импортировать (${selected.size})`, `Import (${selected.size})`)))) : null,
@@ -368,13 +385,16 @@ window.__ModuleLoader__.load({
         error ? h('div', { className: 'ct-card ct-err' }, error) : null,
         result ? h('div', { className: 'ct-card' },
           h('div', { className: result.failed ? 'ct-warn' : 'ct-ok', style: { fontWeight: 600, marginBottom: 6 } }, t(
-            `Импортировано: ${result.imported}, дополнено: ${result.appended}, пропущено: ${result.skipped}, ошибок: ${result.failed}`,
-            `Imported: ${result.imported}, appended: ${result.appended}, skipped: ${result.skipped}, failed: ${result.failed}`)),
+            `Импортировано: ${result.imported}, перенесено: ${result.moved || 0}, дополнено: ${result.appended}, пропущено: ${result.skipped}, ошибок: ${result.failed}`,
+            `Imported: ${result.imported}, moved: ${result.moved || 0}, appended: ${result.appended}, skipped: ${result.skipped}, failed: ${result.failed}`)),
+          result.createdWorkspaces && result.createdWorkspaces.length > 0 ? h('div', { className: 'ct-muted', style: { marginBottom: 6 } },
+            t('Созданы пространства: ', 'Workspaces created: ') + result.createdWorkspaces.join(', ')) : null,
           result.results.map((r) => h('div', { key: r.id, style: { display: 'flex', gap: 8, fontSize: 13 } },
-            h('span', { className: r.status === 'failed' ? 'ct-err' : r.status === 'imported' || r.status === 'appended' ? 'ct-ok' : 'ct-muted', style: { flex: '0 0 auto' } },
+            h('span', { className: r.status === 'failed' ? 'ct-err' : r.status === 'imported' || r.status === 'appended' || r.status === 'moved' ? 'ct-ok' : 'ct-muted', style: { flex: '0 0 auto' } },
               (STATUS[r.status] ? STATUS[r.status]() : r.status)),
             h('span', { className: 'ct-title' }, r.title || r.id),
-            r.error || r.reason ? h('span', { className: 'ct-muted' }, r.error || r.reason) : null)),
+            r.workspaceTitle ? h('span', { className: 'ct-tag' }, r.workspaceTitle) : null,
+            r.error || r.note || r.placement || r.reason ? h('span', { className: 'ct-muted' }, r.error || r.note || r.placement || r.reason) : null)),
           result.attachmentErrors && result.attachmentErrors.length > 0 ? h('div', { className: 'ct-warn', style: { marginTop: 8 } },
             t(`Не удалось сохранить вложений: ${result.attachmentErrors.length}`, `Attachments not saved: ${result.attachmentErrors.length}`)) : null,
           h('div', { className: 'ct-muted', style: { marginTop: 8 } }, t(

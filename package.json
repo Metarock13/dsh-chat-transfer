@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-chat-transfer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Export selected DeepSeek Harness chats with their images into one file and import them on another machine.",
   "type": "module",

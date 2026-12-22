@@ -268,6 +268,21 @@ export function apply(ctx) {
     return map
   }
 
+  /** Session id -> { title, path } of the workspace that lists it (source machine). */
+  function workspaceOfSessions() {
+    const map = new Map()
+    const wr = ctx.get('workspaceRegistry')
+    if (!wr || typeof wr.list !== 'function') return map
+    try {
+      for (const ws of wr.list()) {
+        for (const sid of ws.sessionIds || []) map.set(sid, { title: ws.title || null, path: ws.path || null })
+      }
+    } catch (error) {
+      debugLog('workspace list failed', errorText(error))
+    }
+    return map
+  }
+
   /** Chats offered for export: persisted, not subagent/side sessions, not empty. Newest first. */
   async function listChats() {
     const snapshots = await ctx.sessionPersistence.list()
@@ -317,6 +332,7 @@ export function apply(ctx) {
     const partPath = target + '.part'
     const attachments = ctx.get('attachments')
     const titles = await titlesFor(unique)
+    const workspaces = workspaceOfSessions()
     const manifestSessions = []
     const images = new Map()
     const files = new Map()
@@ -342,6 +358,7 @@ export function apply(ctx) {
             id,
             title: titles.get(id) || null,
             cwd: header.cwd || null,
+            workspace: workspaces.get(id) || null,
             createdAt: header.createdAt || null,
             eventCount: events.length,
             turns: events.filter((e) => e && e.type === 'turn/start').length,
@@ -457,7 +474,7 @@ export function apply(ctx) {
         id: s.id,
         title: s.title || null,
         cwd: s.cwd || null,
-        project: s.cwd ? basename(s.cwd) : null,
+        project: s.workspace && s.workspace.title ? s.workspace.title : (s.cwd ? basename(s.cwd) : null),
         createdAt: s.createdAt || null,
         eventCount: s.eventCount || 0,
         turns: s.turns || 0,
@@ -468,7 +485,116 @@ export function apply(ctx) {
     }
   }
 
-  async function importArchive({ path, ids, remap } = {}, onProgress = () => {}) {
+  /** Same prefix rule as dsh-chat-import's cwdRemap: whole path segments, longest prefix wins. */
+  function applyRemap(cwd, remaps) {
+    if (typeof cwd !== 'string' || !cwd) return cwd
+    let best = null
+    for (const r of remaps) {
+      const from = r.from.replace(/[\\/]+$/, '')
+      if (cwd === from || cwd.startsWith(from + '/') || cwd.startsWith(from + '\\')) {
+        if (!best || from.length > best.from.length) best = { from, to: r.to.replace(/[\\/]+$/, '') }
+      }
+    }
+    if (!best) return cwd
+    const rest = cwd.slice(best.from.length).replace(/^[\\/]+/, '')
+    return rest ? join(best.to, rest) : best.to
+  }
+
+  function isInsideHome(path) {
+    const home = homedir().replace(/[\\/]+$/, '')
+    return typeof path === 'string' && path.startsWith(home + '/') && path.length > home.length + 1
+  }
+
+  /**
+   * Make sure the chat's project folder and its workspace exist here, so dsh-chat-import
+   * files the chat under that workspace instead of its shared fallback workspace.
+   * Returns { cwd, workspace, createdFolder, createdWorkspace } or { cwd, reason }.
+   */
+  async function prepareWorkspace(targetCwd, sourceWorkspace, { createFolders }) {
+    if (!targetCwd) return { cwd: null, reason: 'у чата нет папки проекта' }
+    if (targetCwd.replace(/[\\/]+$/, '') === homedir().replace(/[\\/]+$/, '')) return { cwd: targetCwd, reason: 'папка проекта — домашняя папка' }
+    const wr = ctx.get('workspaceRegistry')
+    if (!wr || typeof wr.create !== 'function') return { cwd: targetCwd, reason: 'реестр пространств недоступен' }
+    let createdFolder = false
+    if (!(await exists(targetCwd))) {
+      if (!createFolders) return { cwd: targetCwd, reason: 'папки проекта нет на этом компьютере' }
+      if (!isInsideHome(targetCwd)) return { cwd: targetCwd, reason: 'папка проекта вне домашней папки: ' + targetCwd }
+      await fsp.mkdir(targetCwd, { recursive: true })
+      createdFolder = true
+    }
+    let ws = null
+    try {
+      ws = await wr.resolveByPath(targetCwd)
+    } catch {
+      ws = null
+    }
+    let createdWorkspace = false
+    if (!ws) {
+      const sameFolder = sourceWorkspace && sourceWorkspace.title && sourceWorkspace.path
+        && basename(sourceWorkspace.path) === basename(targetCwd)
+      const title = sameFolder ? sourceWorkspace.title : basename(targetCwd)
+      ws = await wr.create(targetCwd, title)
+      createdWorkspace = true
+    }
+    return { cwd: targetCwd, workspace: ws ? { title: ws.title, path: ws.path } : null, createdFolder, createdWorkspace }
+  }
+
+  /** Earlier imports of one source chat here: import-<id>, import-<id>-2, ... with their workspace. */
+  function existingImports(sourceId, snapshots) {
+    const wr = ctx.get('workspaceRegistry')
+    const wsOf = new Map()
+    try {
+      for (const ws of (wr && typeof wr.list === 'function' ? wr.list() : [])) {
+        for (const sid of ws.sessionIds || []) wsOf.set(sid, ws)
+      }
+    } catch {
+      /* best effort */
+    }
+    const base = 'import-' + sourceId
+    const out = []
+    for (const snap of snapshots) {
+      const h = snap && snap.header
+      if (!h || (h.id !== base && !h.id.startsWith(base + '-'))) continue
+      const ws = wsOf.get(h.id) || null
+      out.push({ id: h.id, cwd: h.cwd || null, workspacePath: ws ? ws.path : null })
+    }
+    return out
+  }
+
+  /**
+   * dsh-chat-import titles every import "DSH V4 · <title>". Put the chat's own title back
+   * through the same rename the sidebar uses. Best effort: a failure keeps the prefixed title.
+   */
+  async function restoreTitle(sessionId, title) {
+    if (!sessionId || typeof title !== 'string' || !title.trim()) return false
+    const query = ctx.get('sessionQuery')
+    try {
+      const current = query && typeof query.readTitle === 'function' ? await query.readTitle(sessionId) : null
+      if (current && current.title === title) return false
+    } catch {
+      /* rename anyway */
+    }
+    const controller = ctx.get('sessionController')
+    if (!controller || typeof controller.rename !== 'function') return false
+    try {
+      await controller.rename({ sessionId, title })
+      return true
+    } catch (error) {
+      debugLog('rename failed', sessionId, errorText(error))
+      return false
+    }
+  }
+
+  async function turnCount(sessionId) {
+    try {
+      const { events } = await readSession(sessionId)
+      return events.filter((e) => e && e.type === 'turn/start').length
+    } catch {
+      return null
+    }
+  }
+
+  async function importArchive({ path, ids, remap, createFolders = true, moveExisting = true, keepTitles = true } = {}, onProgress = () => {}) {
     const chatImport = ctx.get('chatImport')
     if (!chatImport || typeof chatImport.importPath !== 'function') {
       throw httpError(503, 'NO_CHAT_IMPORT', 'Для импорта нужен включённый плагин dsh-chat-import (служба chatImport не найдена).')
@@ -485,7 +611,20 @@ export function apply(ctx) {
     const cwdRemap = []
     if (remap && typeof remap.from === 'string' && remap.from.trim() && typeof remap.to === 'string' && remap.to.trim()) {
       cwdRemap.push({ from: remap.from.trim(), to: remap.to.trim() })
+    } else if (remap !== false) {
+      // Different home folder on this machine: move project paths under this home by default.
+      const auto = defaultRemap(manifest)
+      if (auto) cwdRemap.push(auto)
     }
+    const sessionInfo = new Map(selected.map((s) => [s.id, s]))
+    let snapshots = []
+    try {
+      snapshots = await ctx.sessionPersistence.list()
+    } catch {
+      snapshots = []
+    }
+    const createdFolders = []
+    const createdWorkspaces = []
 
     const attachments = ctx.get('attachments')
     const refMap = new Map()
@@ -546,20 +685,72 @@ export function apply(ctx) {
           /* first import */
         }
         if (current !== log) await fsp.writeFile(stagingFile, log, 'utf8')
+        const info = sessionInfo.get(id) || {}
+        const targetCwd = applyRemap(info.cwd || null, cwdRemap)
+        const place = await prepareWorkspace(targetCwd, info.workspace || null, { createFolders })
+        if (place.createdFolder) createdFolders.push(place.cwd)
+        if (place.createdWorkspace && place.workspace) createdWorkspaces.push(place.workspace.title)
+
+        // Earlier imports that landed outside their project (dsh-chat-import's shared
+        // workspace): import a fresh copy into the right workspace, then archive the old
+        // copy when nobody continued it here. Archive is reversible; nothing is deleted.
+        let mode = {}
+        let toArchive = []
+        let note = null
+        if (moveExisting && place.workspace) {
+          const earlier = existingImports(id, snapshots)
+          const placedRight = earlier.some((e) => e.workspacePath && e.workspacePath === place.workspace.path)
+          // Only copies in dsh-chat-import's shared workspace (or in none) count as misplaced;
+          // a copy the user keeps in another workspace is left alone.
+          const inFallback = (e) => !e.workspacePath || basename(e.workspacePath) === 'dsh-chat-import-workspace'
+          const misplaced = earlier.filter(inFallback)
+          if (!placedRight && misplaced.length > 0) {
+            mode = { force: true }
+            for (const e of misplaced) {
+              const turns = await turnCount(e.id)
+              if (turns !== null && typeof info.turns === 'number' && turns <= info.turns) toArchive.push(e.id)
+            }
+            note = toArchive.length === misplaced.length
+              ? 'перенесён в «' + place.workspace.title + '»; старая копия убрана в архив'
+              : 'новая копия в «' + place.workspace.title + '»; старая продолжалась здесь и оставлена'
+          }
+        }
         const out = await chatImport.importPath({
           format: 'dsh4',
           path: stagingFile,
           storeImages: true,
           ...(cwdRemap.length > 0 ? { cwdRemap } : {}),
+          ...mode,
         })
+        const status = out && out.status ? out.status : (out && out.alreadyImported ? 'already-imported' : 'imported')
+        if (keepTitles && out && out.sessionId && (status === 'imported' || status === 'appended')) {
+          await restoreTitle(out.sessionId, info.title || null)
+        }
+        let moved = false
+        if (toArchive.length > 0 && status === 'imported' && out && out.sessionId) {
+          const wr = ctx.get('workspaceRegistry')
+          for (const oldId of toArchive) {
+            if (oldId === out.sessionId) continue
+            try {
+              await wr.archiveSession(oldId)
+              moved = true
+            } catch (error) {
+              debugLog('archive failed', oldId, errorText(error))
+              note = 'новая копия в «' + place.workspace.title + '»; старую убрать в архив не удалось'
+            }
+          }
+        }
         results.push({
           id,
           title: titleOf.get(id) || null,
-          status: out && out.status ? out.status : (out && out.alreadyImported ? 'already-imported' : 'imported'),
+          status: moved ? 'moved' : status,
           sessionId: out && out.sessionId ? out.sessionId : null,
           turns: out && typeof out.turns === 'number' ? out.turns : null,
+          workspace: out && out.workspace ? out.workspace : (place.workspace ? place.workspace.path : null),
+          workspaceTitle: place.workspace ? place.workspace.title : null,
+          ...(place.reason ? { placement: place.reason } : {}),
+          ...(note ? { note } : {}),
           ...(out && out.skipReason ? { reason: out.skipReason } : {}),
-          ...(out && out.workspace ? { workspace: out.workspace } : {}),
         })
       } catch (error) {
         results.push({ id, title: titleOf.get(id) || null, status: 'failed', error: errorText(error) })
@@ -573,11 +764,14 @@ export function apply(ctx) {
       total: results.length,
       imported: count('imported'),
       appended: count('appended'),
-      skipped: results.filter((r) => r.status !== 'imported' && r.status !== 'appended' && r.status !== 'failed').length,
+      moved: count('moved'),
+      skipped: results.filter((r) => !['imported', 'appended', 'moved', 'failed'].includes(r.status)).length,
       failed: count('failed'),
       attachmentsSaved: refMap.size,
       attachmentErrors,
       cwdRemap,
+      createdFolders,
+      createdWorkspaces,
       results,
     }
   }
@@ -751,7 +945,9 @@ export function apply(ctx) {
             ids: { type: 'array', items: { type: 'string' }, description: 'Session ids (export: required; import: optional subset).' },
             path: { type: 'string', description: 'export: output file; inspect/import: the .dshchats file.' },
             remapFrom: { type: 'string', description: 'import: source path prefix to replace, e.g. /Users/old.' },
-            remapTo: { type: 'string', description: 'import: replacement prefix on this machine.' },
+            remapTo: { type: 'string', description: 'import: replacement prefix on this machine. Default when omitted: the source home folder is replaced by this home folder.' },
+            createFolders: { type: 'boolean', description: 'import: create missing project folders under the home folder so each chat lands in its own workspace (default true).' },
+            moveExisting: { type: 'boolean', description: 'import: move chats imported earlier into the shared fallback workspace into their project workspaces (default true).' },
           },
           output: {
             schema: { type: 'json' },
@@ -766,7 +962,7 @@ export function apply(ctx) {
             if (args.action === 'inspect') return inspectArchive(args.path)
             if (args.action === 'import') {
               const remap = args.remapFrom && args.remapTo ? { from: args.remapFrom, to: args.remapTo } : undefined
-              return begin('импорт', () => importArchive({ path: args.path, ids: args.ids, remap }))
+              return begin('импорт', () => importArchive({ path: args.path, ids: args.ids, remap, createFolders: args.createFolders !== false, moveExisting: args.moveExisting !== false }))
             }
             throw new Error('Unknown action: ' + args.action)
           },
